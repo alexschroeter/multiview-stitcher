@@ -1,9 +1,11 @@
+import contextlib
 import copy
 import itertools
 import logging
 import math
 import os
 import tempfile
+import threading
 import warnings
 from typing import Union
 
@@ -2782,6 +2784,31 @@ def _get_default_n_parallel_pairwise_regs(msims, g_reg, register_kwargs):
     return n_pairs
 
 
+_blas_controller = None
+_blas_controller_lock = threading.Lock()
+
+
+def _limit_blas_threads(limit):
+    """
+    Context manager limiting the threads of the BLAS libraries to ``limit``.
+
+    Does nothing if ``limit`` is None or if threadpoolctl is not installed.
+    The controller is created once per process, as it searches all loaded
+    libraries when created (several ms, per call of ``register``).
+    """
+    global _blas_controller
+    if limit is None:
+        return contextlib.nullcontext()
+    try:
+        from threadpoolctl import ThreadpoolController
+    except ImportError:
+        return contextlib.nullcontext()
+    with _blas_controller_lock:
+        if _blas_controller is None:
+            _blas_controller = ThreadpoolController()
+    return _blas_controller.limit(limits=limit, user_api="blas")
+
+
 def compute_pairwise_registrations(
     msims,
     g_reg,
@@ -2843,20 +2870,26 @@ def compute_pairwise_registrations(
                 n_parallel_pairwise_regs,
             )
 
-    # report on how many pairwise registrations are computed in parallel
-    if n_parallel_pairwise_regs is None:
-        logger.info("Computing all pairwise registrations in parallel")
-        params = compute(params_xds)[0]
-    elif n_parallel_pairwise_regs > 0:
-        logger.info(
-            "Pairwise registration(s) run in parallel: %s",
-            n_parallel_pairwise_regs,
-        )
-        params = []
-        for i in range(0, len(params_xds), n_parallel_pairwise_regs):
-            params += compute(
-                params_xds[i : i + n_parallel_pairwise_regs],
-            )[0]
+    # Pairs computed at the same time already use the cores, so each of them
+    # calling a multithreaded BLAS only oversubscribes them.
+    several_pairs_at_once = len(params_xds) > 1 and (
+        n_parallel_pairwise_regs is None or n_parallel_pairwise_regs > 1
+    )
+    with _limit_blas_threads(1 if several_pairs_at_once else None):
+        # report on how many pairwise registrations are computed in parallel
+        if n_parallel_pairwise_regs is None:
+            logger.info("Computing all pairwise registrations in parallel")
+            params = compute(params_xds)[0]
+        elif n_parallel_pairwise_regs > 0:
+            logger.info(
+                "Pairwise registration(s) run in parallel: %s",
+                n_parallel_pairwise_regs,
+            )
+            params = []
+            for i in range(0, len(params_xds), n_parallel_pairwise_regs):
+                params += compute(
+                    params_xds[i : i + n_parallel_pairwise_regs],
+                )[0]
 
     return _assign_pairwise_registrations(g_reg_computed, edges, params)
 

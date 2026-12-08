@@ -2048,3 +2048,50 @@ def test_register_3d_pairs_in_parallel_gives_same_result():
         return np.stack([np.asarray(p) for p in params])
 
     np.testing.assert_array_equal(run(), run(n_parallel_pairwise_regs=1))
+
+
+def test_blas_threads_limited_while_several_pairs_run(monkeypatch):
+    """BLAS runs on one thread while several pairs are registered at once."""
+    threadpoolctl = pytest.importorskip("threadpoolctl")
+    if not threadpoolctl.threadpool_info():
+        pytest.skip("no thread pool library loaded")
+
+    def get_blas_threads():
+        return [
+            lib["num_threads"]
+            for lib in threadpoolctl.threadpool_info()
+            if lib["user_api"] == "blas"
+        ]
+
+    before = get_blas_threads()
+    if not before or max(before) == 1:
+        pytest.skip("BLAS has a single thread here")
+
+    seen = []
+    original = registration.phase_correlation_registration
+
+    def recording_registration(fixed_data, moving_data, **kwargs):
+        seen.append(get_blas_threads())
+        return original(fixed_data, moving_data, **kwargs)
+
+    sims = sample_data.generate_tiled_dataset(
+        ndim=2, N_t=1, N_c=1, tile_size=30, tiles_x=3, tiles_y=1, overlap=8
+    )
+    msims = [msi_utils.get_msim_from_sim(sim, scale_factors=[]) for sim in sims]
+
+    for n_parallel, expect_limit in [(None, True), (1, False)]:
+        seen.clear()
+        registration.register(
+            msims,
+            reg_channel_index=0,
+            transform_key=METADATA_TRANSFORM_KEY,
+            new_transform_key=None,
+            pairwise_reg_func=recording_registration,
+            n_parallel_pairwise_regs=n_parallel,
+        )
+        assert len(seen) == 2
+        for threads in seen:
+            assert (max(threads) == 1) == expect_limit
+
+    # restored afterwards
+    assert get_blas_threads() == before
